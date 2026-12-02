@@ -1,0 +1,126 @@
+# Cloud machine: share recordings through Mosaico and train policies with LeRobot.
+# Mosaico is used through the `mosaico` CLI already installed on this machine.
+# Run `just` to list the commands. See ../README.md and ../docs/STARTER_GUIDE.md.
+
+set dotenv-load
+set shell := ["bash", "-euo", "pipefail", "-c"]
+# recipe arguments are also passed as $1, $2... (`just extract` needs it to keep filters quoted)
+set positional-arguments
+
+# never contact the Hugging Face Hub: datasets and models stay on this computer
+export HF_HUB_OFFLINE := "1"
+
+team := env("TEAM", "")
+_project := if team != "" { team } else { "hackathon" }
+mosaico_host := env("MOSAICO_HOST", "mosaico.hackathon.internal")
+mosaico_port := env("MOSAICO_PORT", "6726")
+_api_key := env("MOSAICO_API_KEY", "")
+# the mosaico CLI reads its server address from here
+export MOSAICO_DAEMON_URL := mosaico_host + ":" + mosaico_port
+device := env("DEVICE", "cuda")
+smolvla_rename := env("SMOLVLA_RENAME", '{"observation.images.front": "observation.images.camera1", "observation.images.wrist": "observation.images.camera2"}')
+smolvla_batch := env("SMOLVLA_BATCH", "64")
+_conn := "--host " + mosaico_host + " --port " + mosaico_port
+# LeRobot wants a dataset id; "local/<name>" is just a label, the data lives in data/<name>
+_repo := "--dataset.repo_id=local/"
+
+default:
+    @just --list --unsorted
+
+# install LeRobot in .venv and create .env
+setup:
+    @command -v mosaico >/dev/null || (echo "The mosaico CLI is not installed on this machine: ask the organisers." && exit 1)
+    @test -f .env || (cp .env.example .env && echo "Created .env: open it and fill it in, then run: just connect")
+    uv sync
+
+# save the Mosaico address from .env as the default `mosaico` profile and check it answers
+connect:
+    mosaico profile add hackathon --no-interactive --default --force \
+        --host {{ mosaico_host }} --port {{ mosaico_port }} {{ if _api_key != "" { "--api-key " + _api_key } else { "" } }}
+    mosaico sequence ls --limit 1
+
+# send data/<name> to Mosaico as <TEAM>_<name>_episode_NNNNNN: just push pick [--dry-run]
+push name *args: (_check-parquet "data/" + name)
+    @test -n "{{ team }}" -a "{{ team }}" != "change-me" || (echo "Set TEAM in .env first." && exit 1)
+    mosaicolabs.lerobot_injector "data/{{ name }}" --name "{{ team }}_{{ name }}" \
+        --metadata {{ quote('{"team": "' + team + '", "dataset": "' + name + '"}') }} \
+        {{ _conn }} {{ if _api_key != "" { "--api-key " + _api_key } else { "" } }} {{ args }}
+
+# turn the video copy that `just upload` (laptop) sends, data-video/<name>, back into the image dataset data/<name>
+# that `just push` reads (PNG frames in parquet). An older data/<name> is kept as data/<name>.old-<time>.
+decode name:
+    rm -rf "data/.{{ name }}.decoding"
+    uv run scripts/convert_to_images.py "data-video/{{ name }}" "data/.{{ name }}.decoding"
+    if [ -e "data/{{ name }}" ]; then mv "data/{{ name }}" "data/{{ name }}.old-$(date +%H%M%S)"; fi
+    mv "data/.{{ name }}.decoding" "data/{{ name }}"
+
+# rebuild data/<name> from the sequences matching `mosaico sequence ls` filters: just extract picks --locator 'team-07_pick_*'
+extract name +filters:
+    shift; names=$(mosaico sequence ls -o csv "$@" | grep -v '^No sequences found' | cut -d, -f1); \
+    test -n "$names" || (echo "No sequence matches: $*" && exit 1); \
+    mosaicolabs.lerobot_extractor $names --lerobot-path outputs --name "{{ name }}" {{ _conn }}
+
+# pull every team's datasets out of Mosaico into outputs/pool_<TEAM>_<dataset>, polling until Ctrl+C (read only; index in outputs/pool_index.md): just harvest [--once] [--skip-team X]
+harvest *args:
+    uv run python scripts/harvest.py --host {{ mosaico_host }} --port {{ mosaico_port }} "$@"
+
+# `just upload` (laptop) drops datasets in data/, `just extract` (Mosaico) builds them in
+# outputs/, so the root is resolved at run time instead of being hard-coded to one of them.
+
+# train a policy on data/<name> or outputs/<name>: just train pick act 20000
+train name policy="act" steps="20000" *args="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root=""
+    for candidate in "data/{{ name }}" "outputs/{{ name }}"; do
+        if [[ -f "$candidate/meta/info.json" ]]; then root="$candidate"; break; fi
+    done
+    if [[ -z "$root" ]]; then
+        echo "No dataset at data/{{ name }} or outputs/{{ name }}." >&2
+        echo "Send one from the laptop with 'just upload {{ name }}', or build one from" >&2
+        echo "Mosaico with 'just extract {{ name }} --locator \"*_{{ name }}_*\"'." >&2
+        exit 1
+    fi
+    echo "Training {{ policy }} on $root for {{ steps }} steps."
+    env -u LD_LIBRARY_PATH \
+    uv run lerobot-train {{ _repo }}{{ name }} --dataset.root="$root" \
+        --policy.type={{ policy }} --policy.device={{ device }} --policy.push_to_hub=false \
+        --steps={{ steps }} --output_dir=outputs/train/{{ name }}_{{ policy }} \
+        --trackio.enable=true --trackio.project={{ _project }} \
+        --trackio.run_name={{ name }}_{{ policy }} {{ args }}
+
+# Why train-skill's settings differ from `just train`'s defaults:
+#   --batch_size=32                  the default 8 wastes the GPU and trains slower per epoch
+#   image_transforms.enable=true     the judges set the scene and the lighting, not you:
+#                                    augmentation is what buys the generalisation points
+#   temporal_ensemble_coeff + n_action_steps=1
+#                                    blends overlapping action chunks instead of replaying a
+#                                    100-step chunk blind. Steadier final positioning, which is
+#                                    what peg insertion and cube stacking actually fail on.
+#                                    Slower per control step: drop it if the arm cannot keep up.
+
+# train one sub-skill with the settings tuned for this hackathon: just train-skill box_reindeer
+train-skill name steps="20000" *args="":
+    just train {{ name }} act {{ steps }} \
+        --batch_size={{ env("BATCH_SIZE", "32") }} \
+        --dataset.image_transforms.enable=true \
+        --policy.temporal_ensemble_coeff=0.01 --policy.n_action_steps=1 {{ args }}
+
+# fine-tune the pretrained SmolVLA (lerobot/smolvla_base) on outputs/<name>, saved in outputs/train/<name>_smolvla: just finetune pick 20000
+# smolvla_base names its cameras camera1/2/3: SMOLVLA_RENAME in .env maps our camera names onto them
+finetune name steps="20000" *args="":
+    env -u LD_LIBRARY_PATH \
+    uv run lerobot-train {{ _repo }}{{ name }} --dataset.root="outputs/{{ name }}" \
+        --policy.path=lerobot/smolvla_base --policy.device={{ device }} --policy.push_to_hub=false \
+        --rename_map={{ quote(smolvla_rename) }} \
+        --steps={{ steps }} --batch_size={{ smolvla_batch }} --output_dir=outputs/train/{{ name }}_smolvla \
+        --trackio.enable=true --trackio.project={{ _project }} \
+        --trackio.run_name={{ name }}_smolvla {{ args }}
+
+# serve the trackio dashboard of `just train` runs on port 7860 (view it from the laptop with `just dashboard`)
+dashboard:
+    uv run trackio show --project {{ _project }}
+
+# Mosaico can't read MP4 videos: refuse a dataset whose images aren't stored in its parquet files
+_check-parquet dir:
+    @python3 -c 'import json,sys; d=sys.argv[1]; f=json.load(open(d+"/meta/info.json"))["features"]; v=[k for k,x in f.items() if x.get("dtype")=="video"]; sys.exit(f"{d} stores {v} as MP4 video, which Mosaico cannot read: re-record with just record") if v else print(f"{d}: images stored in parquet")' "{{ dir }}"
